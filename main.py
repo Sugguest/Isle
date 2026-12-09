@@ -6,13 +6,16 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 from app import theme as T
+from app.appearance import ProfileScheduler
 from app.audio import AudioAnalyzer
 from app.config import Config
 from app.constants import APP_NAME, IS_WINDOWS, SINGLE_INSTANCE_KEY, setup_logging
+from app.hotkeys import HotkeyManager
 from app.icon import make_app_icon
 from app.island import IslandWidget
 from app.main_window import MainWindow
 from app.media import DemoProvider, MediaProvider
+from app.notify import Notifier
 from app.tray import Tray
 from app.updater import Updater
 
@@ -37,24 +40,32 @@ def main() -> int:
     server.listen(SINGLE_INSTANCE_KEY)
 
     app.setFont(QFont(T.FONT, 10))
-    app.setStyleSheet(T.QSS)
     app.setWindowIcon(make_app_icon())
 
     cfg = Config()
-    media = DemoProvider() if demo else MediaProvider()
+    media = DemoProvider(cfg) if demo else MediaProvider(cfg)
     audio = AudioAnalyzer()
     updater = Updater()
-    window = MainWindow(cfg, media, audio, updater)
+    notifier = Notifier(cfg)
+    scheduler = ProfileScheduler(cfg)
+    window = MainWindow(cfg, media, audio, updater, notifier, scheduler)
     island = IslandWidget(cfg, media, audio)
     island.open_requested.connect(window.show_window)
-    window._island_ref = island
     window.island = island
     server.newConnection.connect(lambda: (server.nextPendingConnection(), window.show_window()))
     tray = Tray(window, cfg)
 
+    hotkeys = HotkeyManager(
+        cfg,
+        {"play": media.toggle, "next": media.next, "prev": media.prev,
+         "island": lambda: cfg.set("island_enabled", not cfg.get("island_enabled")), "window": window.show_window},
+        lambda label, text: notifier.push("Не удалось назначить сочетание", f"«{text}» ({label}) занято другой программой", "warn"))
+
     media.start()
     if not demo:
         audio.start()
+    window.season_check()
+    scheduler.check()
     if cfg.get("check_updates") and not demo:
         window.check_updates(silent=True)
     if not minimized:
@@ -65,7 +76,7 @@ def main() -> int:
     app.aboutToQuit.connect(cleanup)
     log.info("Isle запущен (demo=%s)", demo)
     code = app.exec()
-    del tray
+    del tray, hotkeys
     return code
 
 

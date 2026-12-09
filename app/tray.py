@@ -28,6 +28,7 @@ class Tray(QObject):
         window.update_available.connect(
             lambda v: self.icon.showMessage(APP_NAME, f"Доступна версия {v}. Открой «Обновления», чтобы установить.",
                                             QSystemTrayIcon.Information, 6000))
+        window.tray_msg = lambda t, m: self.icon.showMessage(APP_NAME, f"{t}\n{m}" if m else t, QSystemTrayIcon.Information, 5000)
         self.icon.show()
 
     def _activated(self, reason):

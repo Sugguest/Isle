@@ -1,288 +1,453 @@
-"""Главное окно: рейл → сайдбар → страницы (в духе Discord)."""
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow,
-                               QProgressBar, QPushButton, QScrollArea, QSlider, QStackedWidget,
-                               QSystemTrayIcon, QToolTip, QVBoxLayout, QWidget)
+"""Главное окно: рейл → сайдбар → страницы; верхняя панель, строка состояния, предпросмотр до применения."""
+import os
+import time
 
-from . import autostart, theme as T
+import numpy as np
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtGui import QCursor, QPainter, QColor
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
+                               QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+                               QStackedWidget, QSystemTrayIcon, QToolTip, QVBoxLayout, QWidget)
+
+from . import pages, sysinfo, theme as T
+from .appearance import Draft
+from .audio import BANDS
+from .backdrop import Backdrop
+from .config import APPEAR_KEYS, DEFAULTS
 from .constants import APP_NAME, GITHUB_REPO, data_dir
+from .dash import Ctx, Dashboard
+from .effects import FxOverlay
 from .icon import make_pixmap
-from .island import EH, IslandWidget
-from .snow import SnowOverlay
+from .island import IslandWidget, preset_values
+from .kit import Page
+from .notify import ToastHost
+from .themes import ORDER, SEASON, THEMES
 from .updater import Updater
 from .version import __version__
-from .widgets import Button, Card, RailButton, Segmented, Toggle
+from .widgets import Button, Card, RailButton
+
+SETTINGS = [("appearance", "01  Внешний вид", pages.p_appearance), ("themes", "02  Темы оформления", pages.p_themes),
+            ("patterns", "03  Фоновые узоры", pages.p_patterns), ("colors", "04  Цвета и эффекты", pages.p_colors),
+            ("anim", "05  Анимации", pages.p_anim), ("island", "06  Music Island", pages.p_island),
+            ("sources", "07  Источники звука", pages.p_sources), ("widgets", "08  Виджеты", pages.p_widgets),
+            ("panels", "09  Панели и управление", pages.p_panels), ("profiles", "10  Профили и пресеты", pages.p_profiles),
+            ("perf", "11  Производительность", pages.p_perf), ("advanced", "12  Дополнительные", pages.p_advanced)]
 
 
-class Page(QWidget):
-    def __init__(self, title, topic):
+class Meter(QWidget):
+    """Мини-индикатор звука для строки состояния."""
+
+    def __init__(self, audio):
         super().__init__()
-        v = QVBoxLayout(self)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(0)
-        head = QWidget()
-        head.setObjectName("PageHeader")
-        head.setAttribute(Qt.WA_StyledBackground, True)
-        head.setFixedHeight(48)
-        h = QHBoxLayout(head)
-        h.setContentsMargins(20, 0, 20, 0)
-        h.setSpacing(12)
-        t = QLabel(title); t.setObjectName("Title"); h.addWidget(t)
-        sep = QFrame(); sep.setFixedSize(1, 24); sep.setStyleSheet("background:#3f4147"); h.addWidget(sep)
-        tp = QLabel(topic); tp.setObjectName("Topic"); h.addWidget(tp); h.addStretch()
-        v.addWidget(head)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        body = QWidget(); body.setObjectName("Page"); body.setAttribute(Qt.WA_StyledBackground, True)
-        outer = QHBoxLayout(body)
-        outer.setContentsMargins(28, 16, 28, 28)
-        col = QWidget(); col.setMaximumWidth(720)
-        self.col = QVBoxLayout(col)
-        self.col.setContentsMargins(0, 0, 0, 0)
-        self.col.setSpacing(8)
-        outer.addWidget(col, 1)
-        outer.addStretch(0)
-        scroll.setWidget(body)
-        v.addWidget(scroll, 1)
+        self.audio, self.lv = audio, np.zeros(10, np.float32)
+        self.setFixedSize(54, 14)
+        self._t = QTimer(self); self._t.timeout.connect(self.tick); self._t.start(66)
 
-    def section(self, text):
-        lbl = QLabel(text.upper()); lbl.setObjectName("Section")
-        lbl.setContentsMargins(2, 12, 0, 8)
-        self.col.addWidget(lbl)
+    def tick(self):
+        if not self.isVisible():
+            return
+        a = self.audio
+        fresh = a.ok and time.monotonic() - a.stamp < 0.3
+        tgt = np.clip((a.db[:BANDS:3][:10] + 72) / 56, 0, 1) if fresh else np.zeros(10, np.float32)
+        self.lv += (tgt - self.lv) * 0.4
+        self.update()
 
-    def add(self, w): self.col.addWidget(w)
-    def finish(self): self.col.addStretch(1)
+    def paintEvent(self, _):
+        qp = QPainter(self)
+        qp.setPen(Qt.NoPen); qp.setBrush(QColor(T.BRAND))
+        for i, v in enumerate(self.lv):
+            h = max(2.0, float(v) * 14)
+            qp.drawRoundedRect(i * 5.4, 14 - h, 3.4, h, 1.2, 1.2)
 
 
 class MainWindow(QMainWindow):
     update_available = Signal(str)
 
-    def __init__(self, cfg, media, audio, updater: Updater):
+    def __init__(self, cfg, media, audio, updater: Updater, notifier, scheduler):
         super().__init__()
         self.cfg, self.media, self.audio, self.updater = cfg, media, audio, updater
+        self.notifier, self.scheduler = notifier, scheduler
+        self.draft = Draft(cfg)
+        self.island = None
+        self.data_path = data_dir()
         self.quitting, self._info, self._silent, self._dark_done = False, None, False, False
-        self._toggles, self._nav = {}, {}
+        self._lock, self._nav, self._idx = False, {}, {}
         self.setWindowTitle(APP_NAME)
-        self.resize(1020, 700)
-        self.setMinimumSize(860, 560)
+        self.resize(1120, 760)
+        self.setMinimumSize(900, 600)
         self.preview = IslandWidget(cfg, media, audio, embedded=True)
 
-        root = QWidget()
-        self.setCentralWidget(root)
-        lay = QHBoxLayout(root)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
+        self.root = Backdrop(cfg)
+        self.setCentralWidget(self.root)
+        lay = QHBoxLayout(self.root)
+        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
         lay.addWidget(self._build_rail())
         lay.addWidget(self._build_sidebar())
-        self.pages = QStackedWidget()
-        self.pages.setObjectName("Content")
-        self.pages.addWidget(self._music_page())
-        self.pages.addWidget(self._general_page())
-        self.pages.addWidget(self._updates_page())
-        lay.addWidget(self.pages, 1)
+        right = QVBoxLayout(); right.setContentsMargins(0, 0, 0, 0); right.setSpacing(0)
+        right.addWidget(self._build_topbar())
+        self.pages = QStackedWidget(); self.pages.setObjectName("Content")
+        right.addWidget(self.pages, 1)
+        right.addWidget(self._build_draftbar())
+        right.addWidget(self._build_statusbar())
+        lay.addLayout(right, 1)
 
-        self.snow = SnowOverlay(root, cfg, self.pages)
-        self.snow.raise_()
-        cfg.changed.connect(self._cfg_changed)
+        ctx = Ctx(cfg, media, audio, notifier)
+        home = Page("Главная", "Твои виджеты")
+        self.dash = Dashboard(ctx)
+        home.add(self.dash); home.finish()
+        self._add_page("home", home)
+        self._add_page("notify", pages.p_notifications(self))
+        for key, _label, fn in SETTINGS:
+            self._add_page(key, fn(self))
+
+        self.fx = FxOverlay(self.root, cfg, self.pages)
+        self.toasts = ToastHost(self.root, cfg)
+        self.tray_msg = None
+        cfg.changed.connect(self._on_cfg)
         updater.check_done.connect(self._on_checked)
-        updater.progress.connect(self.bar.setValue)
+        updater.progress.connect(lambda v: self.bar.setValue(v))
         updater.ready.connect(self._on_ready)
         updater.failed.connect(self._on_failed)
-        self._go(0)
+        notifier.posted.connect(self._on_notify)
+        notifier.changed.connect(self._rebuild_quick)
+        media.state_changed.connect(self._on_media)
+        media.source_event.connect(lambda t: notifier.push("Источник звука скрыт", t, "info", "sources"))
+        scheduler.switched.connect(self._on_profile)
+        self.draft.changed.connect(lambda _k: self._draft_state())
+        self._sys = QTimer(self); self._sys.timeout.connect(self._tick_sys); self._sys.start(1000)
+        self._season_t = QTimer(self); self._season_t.timeout.connect(self.season_check); self._season_t.start(3600_000)
+        self.apply_style()
+        self.goto("home")
 
-    # --- каркас ---------------------------------------------------------------------
+    # ---------------------------------------------------------------- каркас
+    def _add_page(self, key, page):
+        self._idx[key] = self.pages.addWidget(page)
+
     def _build_rail(self):
         rail = QWidget(); rail.setObjectName("Rail"); rail.setAttribute(Qt.WA_StyledBackground, True)
         rail.setFixedWidth(72)
-        v = QVBoxLayout(rail)
-        v.setContentsMargins(0, 12, 0, 12)
-        v.setSpacing(8)
-        self.rb_home = RailButton("logo", "Компоненты")
-        self.rb_home.setChecked(True)
+        v = QVBoxLayout(rail); v.setContentsMargins(0, 12, 0, 12); v.setSpacing(8)
+        self.rb_home = RailButton("logo", "Главная и компоненты"); self.rb_home.setChecked(True)
         self.rb_set = RailButton("gear", "Настройки")
-        grp = QButtonGroup(self)
-        grp.setExclusive(True)
-        grp.addButton(self.rb_home); grp.addButton(self.rb_set)
-        self.rb_home.clicked.connect(lambda: (self.side.setCurrentIndex(0), self._go(0)))
-        self.rb_set.clicked.connect(lambda: (self.side.setCurrentIndex(1), self._go(1)))
-        add = RailButton("plus", "Скоро: новые компоненты", accent=T.GREEN, selectable=False)
-        add.clicked.connect(lambda: QToolTip.showText(QCursor.pos(), "Скоро: новые компоненты"))
-        sep = QFrame(); sep.setFixedSize(32, 2); sep.setStyleSheet("background:#35363c;border-radius:1px")
-        v.addWidget(self.rb_home)
-        v.addWidget(sep, 0, Qt.AlignHCenter)
-        v.addWidget(add)
-        v.addStretch(1)
+        grp = QButtonGroup(self); grp.setExclusive(True); grp.addButton(self.rb_home); grp.addButton(self.rb_set)
+        self.rb_home.clicked.connect(lambda: self.goto("home"))
+        self.rb_set.clicked.connect(lambda: self.goto("appearance"))
+        add = RailButton("plus", "Добавить виджет на главную", accent=T.GREEN, selectable=False)
+        add.clicked.connect(lambda: (self.goto("home"), self.dash.add_menu()))
+        sep = QFrame(); sep.setFixedSize(32, 2); sep.setObjectName("Divider")
+        v.addWidget(self.rb_home); v.addWidget(sep, 0, Qt.AlignHCenter); v.addWidget(add); v.addStretch(1)
         v.addWidget(self.rb_set)
         return rail
 
-    def _side_list(self, title, groups, hint=None):
+    def _side_list(self, title, groups):
         w = QWidget()
         v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
-        head = QWidget(); head.setObjectName("SidebarHeader"); head.setAttribute(Qt.WA_StyledBackground, True)
-        head.setFixedHeight(48)
+        head = QWidget(); head.setObjectName("SidebarHeader"); head.setAttribute(Qt.WA_StyledBackground, True); head.setFixedHeight(48)
         hl = QHBoxLayout(head); hl.setContentsMargins(16, 0, 16, 0)
         t = QLabel(title); t.setObjectName("Title"); hl.addWidget(t)
         v.addWidget(head)
         body = QVBoxLayout(); body.setContentsMargins(8, 12, 8, 8); body.setSpacing(2)
         grp = QButtonGroup(w); grp.setExclusive(True)
         for gtitle, items in groups:
-            s = QLabel(gtitle); s.setObjectName("Section"); s.setContentsMargins(8, 0, 0, 4)
-            body.addWidget(s)
-            for text, idx in items:
-                b = QPushButton(text); b.setObjectName("NavItem"); b.setCheckable(True)
-                b.setCursor(Qt.PointingHandCursor)
-                grp.addButton(b); self._nav[idx] = b
-                b.clicked.connect(lambda _=False, i=idx: self.pages.setCurrentIndex(i))
+            s = QLabel(gtitle); s.setObjectName("Section"); s.setContentsMargins(8, 0, 0, 4); body.addWidget(s)
+            for key, text in items:
+                b = QPushButton(text); b.setObjectName("NavItem"); b.setCheckable(True); b.setCursor(Qt.PointingHandCursor)
+                grp.addButton(b); self._nav[key] = b
+                b.clicked.connect(lambda _=False, k=key: self.goto(k))
                 body.addWidget(b)
-        if hint:
-            h = QLabel(hint); h.setObjectName("Status"); h.setWordWrap(True); h.setContentsMargins(8, 14, 8, 0)
-            body.addWidget(h)
         body.addStretch(1)
         v.addLayout(body, 1)
         return w
 
     def _build_sidebar(self):
-        side = QWidget(); side.setObjectName("Sidebar"); side.setAttribute(Qt.WA_StyledBackground, True)
-        side.setFixedWidth(240)
+        side = QWidget(); side.setObjectName("Sidebar"); side.setAttribute(Qt.WA_StyledBackground, True); side.setFixedWidth(250)
         v = QVBoxLayout(side); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
         self.side = QStackedWidget()
-        self.side.addWidget(self._side_list("Компоненты", [("МОДУЛИ", [("Музыкальный островок", 0)])],
-                                            "Здесь будут появляться новые компоненты."))
-        self.side.addWidget(self._side_list("Настройки", [("ПРИЛОЖЕНИЕ", [("Основные", 1), ("Обновления", 2)])]))
+        self.side.addWidget(self._side_list("Isle", [("КОМПОНЕНТЫ", [("home", "Главная"), ("notify", "Центр уведомлений")])]))
+        self.side.addWidget(self._side_list("Настройки", [("КАТЕГОРИИ", [(k, l) for k, l, _ in SETTINGS])]))
         v.addWidget(self.side, 1)
-        panel = QWidget(); panel.setObjectName("UserPanel"); panel.setAttribute(Qt.WA_StyledBackground, True)
-        panel.setFixedHeight(56)
+        panel = QWidget(); panel.setObjectName("UserPanel"); panel.setAttribute(Qt.WA_StyledBackground, True); panel.setFixedHeight(56)
         h = QHBoxLayout(panel); h.setContentsMargins(10, 0, 10, 0); h.setSpacing(10)
         av = QLabel(); av.setPixmap(make_pixmap(32)); av.setFixedSize(32, 32); h.addWidget(av)
         col = QVBoxLayout(); col.setSpacing(0)
         n = QLabel(APP_NAME); n.setObjectName("RowTitle"); col.addWidget(n)
-        self.panel_status = QLabel(f"Версия {__version__}"); self.panel_status.setObjectName("Status")
-        col.addWidget(self.panel_status)
+        self.panel_status = QLabel(f"Версия {__version__}"); self.panel_status.setObjectName("Status"); col.addWidget(self.panel_status)
         h.addLayout(col, 1)
         v.addWidget(panel)
         return side
 
-    def _go(self, idx):
+    def _build_topbar(self):
+        bar = QWidget(); bar.setObjectName("TopBar"); bar.setAttribute(Qt.WA_StyledBackground, True); bar.setFixedHeight(40)
+        self.topbar = bar
+        h = QHBoxLayout(bar); h.setContentsMargins(16, 0, 12, 0); h.setSpacing(6)
+        self.top_title = QLabel(""); self.top_title.setObjectName("Status")
+        h.addWidget(self.top_title); h.addStretch(1)
+        self.quick_box = QHBoxLayout(); self.quick_box.setSpacing(6)
+        h.addLayout(self.quick_box)
+        return bar
+
+    def _build_draftbar(self):
+        bar = QWidget(); bar.setObjectName("DraftBar"); bar.setAttribute(Qt.WA_StyledBackground, True); bar.setFixedHeight(52)
+        h = QHBoxLayout(bar); h.setContentsMargins(20, 0, 16, 0); h.setSpacing(8)
+        l = QLabel("Есть неприменённые изменения оформления — в предпросмотре они уже видны"); l.setObjectName("RowTitle")
+        h.addWidget(l, 1)
+        cancel, ok = Button("Отменить"), Button("Применить", True)
+        cancel.clicked.connect(self.draft.revert); ok.clicked.connect(self.apply_draft)
+        h.addWidget(cancel); h.addWidget(ok)
+        self.draftbar = bar
+        bar.hide()
+        return bar
+
+    def _build_statusbar(self):
+        bar = QWidget(); bar.setObjectName("StatusBar"); bar.setAttribute(Qt.WA_StyledBackground, True); bar.setFixedHeight(28)
+        self.statusbar = bar
+        h = QHBoxLayout(bar); h.setContentsMargins(16, 0, 16, 0); h.setSpacing(14)
+        self.sb_src = QLabel("Ничего не играет"); self.sb_src.setObjectName("Status")
+        h.addWidget(self.sb_src); h.addWidget(Meter(self.audio)); h.addStretch(1)
+        self.sb_sys = QLabel(""); self.sb_sys.setObjectName("Status")
+        self.sb_theme = QLabel(""); self.sb_theme.setObjectName("Status")
+        v = QLabel(f"v{__version__}"); v.setObjectName("Status")
+        for w in (self.sb_sys, self.sb_theme, v):
+            h.addWidget(w)
+        return bar
+
+    # ---------------------------------------------------------------- навигация
+    def goto(self, key):
+        if key not in self._idx:
+            return
+        settings = key in dict((k, 1) for k, _, _ in SETTINGS)
+        self.side.setCurrentIndex(1 if settings else 0)
+        (self.rb_set if settings else self.rb_home).setChecked(True)
+        if key in self._nav:
+            self._nav[key].setChecked(True)
+        self._switch(self._idx[key])
+        self.top_title.setText(self._nav[key].text().strip() if key in self._nav else "")
+        self.fx.refresh_targets()
+
+    def _switch(self, idx):
+        if idx == self.pages.currentIndex():
+            return
+        mode = self.draft.values.get("page_anim", "fade")
+        if mode != "none" and self.cfg.get("fx_transitions") and self.isVisible():
+            from PySide6.QtWidgets import QLabel as L
+            lab = L(self.pages)
+            lab.setPixmap(self.pages.grab()); lab.setGeometry(self.pages.rect()); lab.show(); lab.raise_()
+            eff = QGraphicsOpacityEffect(lab); lab.setGraphicsEffect(eff)
+            ms = max(40, int(200 / max(T.SPEED, 0.1)))
+            a = QPropertyAnimation(eff, b"opacity", lab); a.setDuration(ms); a.setStartValue(1.0); a.setEndValue(0.0)
+            a.setEasingCurve(QEasingCurve.OutCubic)
+            a.finished.connect(lab.deleteLater); a.start()
+            if mode == "slide":
+                b = QPropertyAnimation(lab, b"pos", lab); b.setDuration(ms); b.setStartValue(QPoint(0, 0)); b.setEndValue(QPoint(-36, 0))
+                b.setEasingCurve(QEasingCurve.OutCubic); b.start()
         self.pages.setCurrentIndex(idx)
-        if idx in self._nav:
-            self._nav[idx].setChecked(True)
 
-    # --- страницы -----------------------------------------------------------------
-    def _toggle(self, key):
-        t = Toggle(self.cfg.get(key))
-        t.toggled.connect(lambda v, k=key: self.cfg.set(k, v))
-        self._toggles[key] = t
-        return t
+    # ---------------------------------------------------------------- стиль
+    def apply_style(self):
+        style = {k: self.cfg.get(k) for k in APPEAR_KEYS}
+        QApplication.instance().setStyleSheet(T.apply_style(style))
+        self.root.set_style(style)
+        if hasattr(self, "fx"):
+            self.fx.set_style(style)
+        T.apply_titlebar(self)
+        self._effects()
+        self._rebuild_quick()
+        self._statusbar_vis()
+        self.sb_theme.setText(f"{THEMES.get(style['theme'], THEMES['discord'])['name']}"
+                              + (f" · {self.cfg.get('active_preset')}" if self.cfg.get("active_preset") else ""))
+        for w in (self.preview, self.island):
+            if w is not None:
+                w.update()
+        self.update()
 
-    def _cfg_changed(self, key):
-        t = self._toggles.get(key)
-        if t is not None and t.isChecked() != bool(self.cfg.get(key)):
-            t.blockSignals(True); t.setChecked(bool(self.cfg.get(key))); t.blockSignals(False)
-            t._on_toggled(t.isChecked())
+    def _effects(self):
+        sh = T.SHADOW if self.cfg.get("fx_shadows") else 0
+        gl = T.GLOW if self.cfg.get("fx_glow") else 0
+        for w in self.findChildren(Card):
+            if sh > 0:
+                e = QGraphicsDropShadowEffect(w)
+                e.setBlurRadius(10 + sh * 22); e.setOffset(0, 2 + sh * 4)
+                c = QColor(0, 0, 0); c.setAlphaF(min(0.6, 0.15 + sh * 0.5)); e.setColor(c)
+                w.setGraphicsEffect(e)
+            else:
+                w.setGraphicsEffect(None)
+        for b in self.findChildren(QPushButton, "Primary"):
+            if gl > 0:
+                e = QGraphicsDropShadowEffect(b)
+                e.setBlurRadius(8 + gl * 24); e.setOffset(0, 0)
+                c = QColor(T.BRAND); c.setAlphaF(min(0.85, gl)); e.setColor(c)
+                b.setGraphicsEffect(e)
+            else:
+                b.setGraphicsEffect(None)
 
-    def _music_page(self):
-        pg = Page("Музыкальный островок", "Текущий трек и живая волна поверх рабочего стола")
-        pg.section("Предпросмотр")
-        prev = QFrame(); prev.setObjectName("Preview"); prev.setFixedHeight(int(EH) + 52)
-        pl = QHBoxLayout(prev); pl.addStretch(); pl.addWidget(self.preview); pl.addStretch()
-        pg.add(prev)
-        pg.section("Поведение")
-        c = Card()
-        c.add_row("Показывать островок", "Плавающая панель на рабочем столе", self._toggle("island_enabled"))
-        c.add_row("Раскрывать при наведении", "Если выключено — раскрытие по клику", self._toggle("expand_on_hover"))
-        c.add_row("Раскрывать при смене трека", "Островок на пару секунд раскроется, когда начнётся новый трек", self._toggle("expand_on_track"))
-        c.add_row("Скрывать, когда ничего не играет", "Островок появится вместе с музыкой", self._toggle("hide_when_idle"))
-        c.add_row("Прилипать к панели задач", "Перетащи островок на панель задач — он встанет в неё и будет раскрываться вверх", self._toggle("dock_to_taskbar"))
-        c.add_row("Поверх всех окон", "Если выключить, островок будет на уровне обычных окон", self._toggle("always_on_top"))
-        pg.add(c)
-        pg.section("Внешний вид")
-        c2 = Card()
-        sty = Segmented([("bars", "Столбики"), ("wave", "Волна")], self.cfg.get("wave_style"))
-        sty.changed.connect(lambda v: self.cfg.set("wave_style", v))
-        c2.add_row("Стиль визуализатора", None, sty)
-        col = Segmented([("cover", "Из обложки"), ("brand", "Фирменный")], self.cfg.get("wave_color"))
-        col.changed.connect(lambda v: self.cfg.set("wave_color", v))
-        c2.add_row("Цвет волны", "Подбирается под обложку текущего трека", col)
-        sl = QSlider(Qt.Horizontal); sl.setRange(80, 140); sl.setPageStep(10); sl.setFixedWidth(150)
-        sl.setValue(self.cfg.get("island_scale"))
-        val = QLabel(f"{sl.value()}%"); val.setFixedWidth(44); val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        sl.valueChanged.connect(lambda v: (val.setText(f"{v}%"), self.cfg.set("island_scale", v)))
-        box = QWidget(); bl = QHBoxLayout(box); bl.setContentsMargins(0, 0, 0, 0); bl.addWidget(sl); bl.addWidget(val)
-        c2.add_row("Размер", None, box)
-        ss = QSlider(Qt.Horizontal); ss.setRange(50, 250); ss.setPageStep(10); ss.setFixedWidth(150)
-        ss.setValue(self.cfg.get("wave_sensitivity"))
-        sv = QLabel(f"{ss.value()}%"); sv.setFixedWidth(44); sv.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        ss.valueChanged.connect(lambda v: (sv.setText(f"{v}%"), self.cfg.set("wave_sensitivity", v)))
-        sbox = QWidget(); sl2 = QHBoxLayout(sbox); sl2.setContentsMargins(0, 0, 0, 0); sl2.addWidget(ss); sl2.addWidget(sv)
-        c2.add_row("Чувствительность волны", "Выше — волна сильнее реагирует на звук, ниже — спокойнее", sbox)
-        pg.add(c2)
-        row = QHBoxLayout()
-        b = Button("Сбросить позицию")
-        b.clicked.connect(lambda: self.island.reset_position() if getattr(self, "island", None) else None)
-        row.addWidget(b); row.addStretch(1)
-        pg.col.addSpacing(6); pg.col.addLayout(row)
-        pg.finish()
-        return pg
+    def apply_draft(self):
+        self.draft.commit()
+        self.cfg.set("active_preset", "")
+        self.apply_style()
+        self._draft_state()
+        self.notifier.push("Оформление применено", THEMES.get(self.draft.values["theme"], THEMES["discord"])["name"], "ok")
 
-    def _general_page(self):
-        pg = Page("Основные", "Поведение самого приложения")
-        pg.section("Запуск")
-        c = Card()
-        t = Toggle(autostart.is_enabled())
-        t.toggled.connect(lambda v: (autostart.set_enabled(v), self.cfg.set("autostart", v)))
-        c.add_row("Запускать вместе с Windows", "Isle стартует свёрнутым в трей", t)
-        c.add_row("Закрытие окна сворачивает в трей", "Островок продолжит работать в фоне", self._toggle("close_to_tray"))
-        pg.add(c)
-        pg.section("Новогоднее настроение")
-        cs = Card()
-        cs.add_row("Падающий снег", "Снежинки разлетаются, если провести по ним мышкой", self._toggle("snow_fall"))
-        cs.add_row("Сугробы на кнопках", "Снег лежит на кнопках, карточках и на островке", self._toggle("snow_caps"))
-        sa = QSlider(Qt.Horizontal); sa.setRange(10, 100); sa.setPageStep(10); sa.setFixedWidth(150)
-        sa.setValue(self.cfg.get("snow_amount"))
-        sav = QLabel(f"{sa.value()}%"); sav.setFixedWidth(44); sav.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        sa.valueChanged.connect(lambda v: (sav.setText(f"{v}%"), self.cfg.set("snow_amount", v)))
-        sab = QWidget(); sal = QHBoxLayout(sab); sal.setContentsMargins(0, 0, 0, 0); sal.addWidget(sa); sal.addWidget(sav)
-        cs.add_row("Количество снега", None, sab)
-        pg.add(cs)
-        pg.section("Данные")
-        c2 = Card()
-        folder = Button("Открыть папку")
-        folder.clicked.connect(self._open_data)
-        c2.add_row("Папка с настройками и логом", str(data_dir()), folder)
-        pg.add(c2)
-        pg.finish()
-        return pg
+    def _draft_state(self):
+        self.draftbar.setVisible(self.draft.is_dirty())
 
-    def _updates_page(self):
-        pg = Page("Обновления", "Isle обновляется через GitHub Releases")
-        pg.section("Версия")
-        c = Card()
-        c.add_row("Установленная версия", None, QLabel(__version__))
-        c.add_row("Проверять при запуске", "Тихо, без окон — только уведомление в трее", self._toggle("check_updates"))
-        pg.add(c)
-        pg.section("Статус")
-        c2 = Card()
+    def apply_preset(self, name):
+        vals = self.cfg.get("presets").get(name)
+        if not vals:
+            return
+        self._lock = True
+        self.cfg.set_many(vals)
+        self._lock = False
+        self.cfg.set("active_preset", name)
+        self.draft.revert()
+        self.apply_style()
+        self.notifier.push("Пресет применён", name, "ok")
+
+    def apply_island_preset(self, name):
+        self._lock = True
+        self.cfg.set_many(preset_values(name))
+        self._lock = False
+
+    def reset_appearance(self):
+        self.draft.select_theme("discord")
+        self.draft.set_many({"anim_speed": 100, "ui_scale": 100, "density": "normal", "backdrop_grad": True, "page_anim": "fade"})
+        self.apply_draft()
+        self.apply_island_preset("classic")
+
+    def set_perf(self, mode):
+        self._lock = True
+        self.cfg.set_many({**pages.PERF[mode], "perf_mode": mode})
+        self._lock = False
+        self.fx.set_style(self.draft.values if False else {k: self.cfg.get(k) for k in APPEAR_KEYS})
+        self.root.refresh_timer()
+        self._effects()
+
+    def reset_all(self):
+        if QMessageBox.question(self, "Сбросить всё", "Вернуть ВСЕ настройки к состоянию после установки?\nПресеты и профили будут удалены.") != QMessageBox.Yes:
+            return
+        self.cfg.reset([k for k in DEFAULTS if k not in ("src_known",)])
+        self.draft.revert()
+        self.apply_style()
+        self.notifier.push("Настройки сброшены", "", "info")
+
+    def season_check(self):
+        if not self.cfg.get("auto_season"):
+            return
+        tid = SEASON[time.localtime().tm_mon]
+        if self.cfg.get("theme") != tid:
+            self.draft.select_theme(tid)
+            self.draft.commit()
+            self.apply_style()
+            self.notifier.push("Тема по времени года", THEMES[tid]["name"], "info")
+
+    def set_mode(self, adv):
+        self.draft.set("mode", "advanced" if adv else "standard")
+        self.cfg.set("mode", "advanced" if adv else "standard")
+        self.apply_style()
+
+    # ---------------------------------------------------------------- реакции
+    def _on_cfg(self, key):
+        if not self._lock:
+            if key in ("isl_bg", "isl_bg_alpha", "isl_border_mode", "isl_glow", "isl_radius", "isl_cover", "isl_wave",
+                       "isl_show_cover", "isl_show_artist", "isl_show_source", "isl_show_progress", "isl_show_times",
+                       "isl_show_title_collapsed", "isl_btn_prev", "isl_btn_next", "isl_btn_size", "wave_color") \
+                    and self.cfg.get("isl_preset") != "custom":
+                self.cfg.set("isl_preset", "custom")
+            if key in pages.PERF["max"] and key != "perf_mode" and self.cfg.get("perf_mode") != "custom":
+                self.cfg.set("perf_mode", "custom")
+        if key in ("fx_shadows", "fx_glow"):
+            self._effects()
+        if key in ("fx_backdrop_anim", "fps_ui", "perf_pause_inactive"):
+            self.root.refresh_timer()
+            self.fx.set_style({k: self.cfg.get(k) for k in APPEAR_KEYS})
+        if key in ("quick_actions", "topbar", "island_enabled", "fx_particles", "perf_mode", "mode", "theme"):
+            self._rebuild_quick()
+        if key == "statusbar":
+            self._statusbar_vis()
+        if key == "widgets":
+            QTimer.singleShot(50, lambda: (self._effects(), self.fx.refresh_targets()))
+        if key == "island_enabled" and self.island is not None and self.cfg.get(key) is False:
+            pass
+
+    def _on_notify(self, it):
+        if self.isVisible() and not self.isMinimized():
+            self.toasts.show_toast(it)
+        elif self.tray_msg and self.cfg.get("notify_toasts"):
+            self.tray_msg(it["title"], it.get("text", ""))
+
+    def _on_profile(self, profile, preset):
+        self.apply_preset(preset)
+        self.notifier.push(f"Профиль «{profile}»", f"Применён пресет «{preset}»", "info", "profiles")
+
+    def _on_media(self, st):
+        if st.has_session:
+            self.sb_src.setText(f"{'▶' if st.playing else '❚❚'}  {st.source} — {st.title}"[:70])
+        else:
+            self.sb_src.setText("Ничего не играет")
+
+    def _tick_sys(self):
+        if self.statusbar.isVisible():
+            self.sb_sys.setText(f"CPU {sysinfo.cpu_percent():.0f}%   RAM {sysinfo.ram_percent():.0f}%")
+
+    def _statusbar_vis(self):
+        m = self.cfg.get("statusbar")
+        self.statusbar.setVisible(m == "on" or (m == "auto" and T.ADVANCED))
+
+    # ---------------------------------------------------------------- быстрые кнопки
+    def _rebuild_quick(self):
+        self.topbar.setVisible(bool(self.cfg.get("topbar")))
+        while self.quick_box.count():
+            w = self.quick_box.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        cfg = self.cfg
+        n = self.notifier.unread()
+        defs = {
+            "notify": (f"Уведомления{f' ({n})' if n else ''}", n > 0, lambda: self.goto("notify")),
+            "mode": ("Advanced", cfg.get("mode") == "advanced", lambda: self.set_mode(cfg.get("mode") != "advanced")),
+            "island": ("Островок", bool(cfg.get("island_enabled")), lambda: cfg.set("island_enabled", not cfg.get("island_enabled"))),
+            "effects": ("Эффекты", bool(cfg.get("fx_particles")) and bool(cfg.get("fx_backdrop_anim")),
+                        lambda: cfg.set_many({"fx_particles": not cfg.get("fx_particles"), "fx_backdrop_anim": not cfg.get("fx_backdrop_anim")}
+                                             if cfg.get("fx_particles") == cfg.get("fx_backdrop_anim") else {"fx_particles": True, "fx_backdrop_anim": True})),
+            "theme": (f"Тема: {THEMES.get(cfg.get('theme'), THEMES['discord'])['name']} ›", False, self._next_theme),
+            "perf": ({"max": "Макс.", "balanced": "Баланс", "eco": "Эконом.", "min": "Мин.", "custom": "Своя"}.get(cfg.get("perf_mode"), "") + " · режим",
+                     False, self._next_perf),
+        }
+        for key in cfg.get("quick_actions"):
+            if key not in defs:
+                continue
+            text, checked, fn = defs[key]
+            b = QPushButton(text); b.setObjectName("QuickChip"); b.setCheckable(True); b.setChecked(checked)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, f=fn: f())
+            self.quick_box.addWidget(b)
+
+    def _next_theme(self):
+        cur = self.cfg.get("theme")
+        nxt = ORDER[(ORDER.index(cur) + 1) % len(ORDER)] if cur in ORDER else ORDER[0]
+        self.draft.select_theme(nxt)
+        self.apply_draft()
+
+    def _next_perf(self):
+        order = ["max", "balanced", "eco", "min"]
+        cur = self.cfg.get("perf_mode")
+        self.set_perf(order[(order.index(cur) + 1) % 4] if cur in order else "balanced")
+
+    # ---------------------------------------------------------------- обновления
+    def build_update_card(self, card):
+        card.add_row("Установленная версия", None, QLabel(__version__))
+        from .kit import r_toggle
+        r_toggle(card, self.cfg, "check_updates", "Проверять при запуске", "Тихо, без окон — только уведомление")
         box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(16, 14, 16, 14); v.setSpacing(10)
         self.lbl_status = QLabel("Ещё не проверялось"); self.lbl_status.setObjectName("RowTitle"); v.addWidget(self.lbl_status)
-        self.lbl_notes = QLabel(""); self.lbl_notes.setObjectName("RowDesc"); self.lbl_notes.setWordWrap(True)
-        self.lbl_notes.hide(); v.addWidget(self.lbl_notes)
+        self.lbl_notes = QLabel(""); self.lbl_notes.setObjectName("RowDesc"); self.lbl_notes.setWordWrap(True); self.lbl_notes.hide(); v.addWidget(self.lbl_notes)
         self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.setTextVisible(False); self.bar.hide(); v.addWidget(self.bar)
         r = QHBoxLayout(); r.setSpacing(8)
         self.btn_check = Button("Проверить обновления"); self.btn_check.clicked.connect(lambda: self.check_updates())
-        self.btn_install = Button("Скачать и установить", primary=True); self.btn_install.hide()
-        self.btn_install.clicked.connect(self._install)
+        self.btn_install = Button("Скачать и установить", True); self.btn_install.hide(); self.btn_install.clicked.connect(self._install)
         r.addWidget(self.btn_check); r.addWidget(self.btn_install); r.addStretch(1)
         v.addLayout(r)
-        c2.add_row_widget = None
-        c2._lay.addWidget(box)
-        pg.add(c2)
-        pg.finish()
-        return pg
+        card.add_widget(box)
 
-    # --- обновления ------------------------------------------------------------------
     def check_updates(self, silent=False):
         self._silent = silent
         self.btn_check.setEnabled(False)
@@ -300,12 +465,12 @@ class MainWindow(QMainWindow):
             return
         self._info = info
         self.lbl_status.setText(f"Доступна версия {info.version}")
-        self.panel_status.setObjectName("Ok"); self.panel_status.setStyleSheet("")
-        self.panel_status.style().unpolish(self.panel_status); self.panel_status.style().polish(self.panel_status)
+        self.panel_status.setObjectName("Ok"); self.panel_status.style().unpolish(self.panel_status); self.panel_status.style().polish(self.panel_status)
         self.panel_status.setText(f"Доступно обновление {info.version}")
         if info.notes:
             self.lbl_notes.setText(info.notes[:600]); self.lbl_notes.show()
         self.btn_install.show()
+        self.notifier.push("Доступно обновление", f"Версия {info.version}. Настройки → Дополнительные", "ok", "updates")
         if self._silent:
             self.update_available.emit(info.version)
 
@@ -327,14 +492,13 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(msg)
         self.bar.hide(); self.btn_install.setEnabled(True); self.btn_check.setEnabled(True)
 
-    def _open_data(self):
-        import os
+    def open_data(self):
         try:
             os.startfile(str(data_dir()))  # type: ignore[attr-defined]
         except Exception:
             pass
 
-    # --- окно -------------------------------------------------------------------------
+    # ---------------------------------------------------------------- окно
     def show_window(self):
         self.showNormal(); self.raise_(); self.activateWindow()
 
@@ -344,14 +508,24 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.snow.setGeometry(self.centralWidget().rect())
-        self.snow.raise_()
+        for w in (self.fx, self.toasts):
+            w.setGeometry(self.root.rect()); w.raise_()
 
     def showEvent(self, e):
         if not self._dark_done:
-            T.apply_dark_titlebar(self)
+            T.apply_titlebar(self)
             self._dark_done = True
+        QTimer.singleShot(0, self.root.refresh_timer)
         super().showEvent(e)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (e.Type.ActivationChange, e.Type.WindowStateChange):
+            self.root.refresh_timer()
+
+    def hideEvent(self, e):
+        self.root.refresh_timer()
+        super().hideEvent(e)
 
     def closeEvent(self, e):
         if self.quitting or not self.cfg.get("close_to_tray") or not QSystemTrayIcon.isSystemTrayAvailable():
